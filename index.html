@@ -1418,6 +1418,9 @@ const AudioEngine = {
       this.noiseBuf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
       const data = this.noiseBuf.getChannelData(0);
       for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+
+      this.voiceBufs = this.voiceBufs || {};
+      this.buildVoiceBuffers();
     }
     if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume();
   },
@@ -1624,28 +1627,162 @@ const AudioEngine = {
     this.noise({ dur: 0.11, vol: 0.20, filterType: 'highpass', freq: 2300, delayStart: 0.04, wet: 0.22 });
   },
 
-  examenOral(charId = 'aldo') {
-    if (!this.enabled) return;
-    // Spoken voice callout ("¡Examen oral!" / "¡Pulso Pantera!") via Web Speech API
-    try {
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window && typeof SpeechSynthesisUtterance !== 'undefined') {
-        window.speechSynthesis.cancel();
-        const text = charId === 'aldo' ? '¡Examen oral!' : '¡Pulso Pantera!';
-        const u = new SpeechSynthesisUtterance(text);
-        const voices = window.speechSynthesis.getVoices ? window.speechSynthesis.getVoices() : [];
-        const esVoice = voices.find(v => /^es[-_]MX/i.test(v.lang)) || voices.find(v => /^es/i.test(v.lang));
-        if (esVoice) u.voice = esVoice;
-        u.lang = (esVoice && esVoice.lang) || 'es-MX';
-        u.rate = 1.12;
-        u.pitch = charId === 'aldo' ? 0.92 : (charId === 'sofia' ? 1.15 : 0.98);
-        u.volume = 0.95;
-        window.speechSynthesis.speak(u);
+  // Zero-lag 32-bit Formant Vocal Synthesizer -> pre-renders crisp Spanish arcade callouts into AudioBuffers
+  synthFormantPhrase(phonemes, basePitch = 122) {
+    if (!this.ctx) return null;
+    const sr = this.ctx.sampleRate;
+    const totalDur = phonemes.reduce((a, p) => a + p.d, 0);
+    const len = Math.max(1, Math.floor(sr * (totalDur + 0.04)));
+    const buf = this.ctx.createBuffer(1, len, sr);
+    const out = buf.getChannelData(0);
+
+    // 3 parallel 2nd-order resonant bandpass formant filters (F1, F2, F3)
+    const mkFilter = () => ({ y1: 0, y2: 0, x1: 0, x2: 0 });
+    const f1 = mkFilter(), f2 = mkFilter(), f3 = mkFilter();
+    const stepBP = (st, x, fc, bw) => {
+      const r = Math.exp(-Math.PI * bw / sr);
+      const w = 2 * Math.PI * fc / sr;
+      const a1 = -2 * r * Math.cos(w);
+      const a2 = r * r;
+      const b0 = 1 - r;
+      const y = b0 * (x - st.x2) - a1 * st.y1 - a2 * st.y2;
+      st.x2 = st.x1; st.x1 = x;
+      st.y2 = st.y1; st.y1 = y;
+      return y;
+    };
+
+    let idx = 0, phase = 0, prevF1 = 500, prevF2 = 1500, prevF3 = 2500;
+    for (let pi = 0; pi < phonemes.length; pi++) {
+      const ph = phonemes[pi];
+      const nS = Math.max(1, Math.floor(ph.d * sr));
+      const p0 = (ph.p0 || 1.0) * basePitch;
+      const p1 = (ph.p1 || ph.p0 || 1.0) * basePitch;
+      for (let i = 0; i < nS && idx < len; i++, idx++) {
+        const t = i / nS;
+        const env = (t < 0.08 ? t / 0.08 : (t > 0.88 ? (1 - t) / 0.12 : 1)) * (ph.v !== undefined ? ph.v : 1);
+        let s = 0;
+        if (ph.type === 'v') {
+          const f0 = p0 + (p1 - p0) * t + Math.sin(idx / sr * 34) * 1.8;
+          phase += f0 / sr;
+          if (phase >= 1) phase -= 1;
+          // Rich glottal pulse (sharp harmonic rolloff + chest warmth)
+          const glottal = (phase < 0.42)
+            ? Math.sin((phase / 0.42) * Math.PI)
+            : -0.24 * Math.sin(((phase - 0.42) / 0.58) * Math.PI);
+          const cf1 = prevF1 + (ph.f1 - prevF1) * Math.min(1, t * 3.2);
+          const cf2 = prevF2 + (ph.f2 - prevF2) * Math.min(1, t * 3.2);
+          const cf3 = prevF3 + (ph.f3 - prevF3) * Math.min(1, t * 3.2);
+          const exc = glottal + (Math.random() * 2 - 1) * 0.035;
+          s = (stepBP(f1, exc, cf1, 75) * 1.15 + stepBP(f2, exc, cf2, 110) * 0.72 + stepBP(f3, exc, cf3, 150) * 0.36) * env;
+        } else if (ph.type === 'n') {
+          // Shaped consonant noise burst (S, K, P, T, R tap)
+          const wn = Math.random() * 2 - 1;
+          s = stepBP(f2, wn, ph.fc || 2400, ph.bw || 900) * env * 0.65;
+        }
+        // Soft-clip punch for arcade vocal presence
+        out[idx] = Math.tanh(s * 2.1);
       }
-    } catch (err) {}
+      if (ph.type === 'v') { prevF1 = ph.f1; prevF2 = ph.f2; prevF3 = ph.f3; }
+    }
+    return buf;
+  },
+
+  buildVoiceBuffers() {
+    if (!this.ctx || !this.voiceBufs) return;
+    // "¡EK - SA - MEN  O - RAL!" (Aldo's iconic shout, ~0.68s crisp punchy delivery!)
+    if (!this.voiceBufs.aldo) {
+      this.voiceBufs.aldo = this.synthFormantPhrase([
+        { type: 'v', d: 0.065, f1: 520, f2: 1850, f3: 2550, p0: 1.05, p1: 1.14, v: 0.9 }, // E
+        { type: 'n', d: 0.022, fc: 1850, bw: 700, v: 0.65 },                                // K
+        { type: 'n', d: 0.052, fc: 5200, bw: 1600, v: 0.72 },                               // S
+        { type: 'v', d: 0.090, f1: 780, f2: 1280, f3: 2500, p0: 1.24, p1: 1.20, v: 1.05 },// A (stressed)
+        { type: 'v', d: 0.038, f1: 280, f2: 950,  f3: 2200, p0: 1.10, p1: 1.05, v: 0.55 },// M
+        { type: 'v', d: 0.062, f1: 500, f2: 1820, f3: 2520, p0: 1.04, p1: 0.98, v: 0.85 },// E
+        { type: 'v', d: 0.036, f1: 300, f2: 1200, f3: 2200, p0: 0.96, p1: 0.94, v: 0.50 },// N
+        { type: 's', d: 0.035 },                                                            // gap
+        { type: 'v', d: 0.078, f1: 490, f2: 860,  f3: 2400, p0: 1.08, p1: 1.16, v: 0.95 },// O
+        { type: 'n', d: 0.022, fc: 1450, bw: 500, v: 0.50 },                                // R
+        { type: 'v', d: 0.145, f1: 790, f2: 1260, f3: 2520, p0: 1.28, p1: 0.84, v: 1.15 },// A-AL!!
+        { type: 'v', d: 0.045, f1: 380, f2: 1050, f3: 2350, p0: 0.82, p1: 0.78, v: 0.55 },// L
+      ], 124);
+    }
+    // "¡PUL - SO  PAN - TE - RA!" (Sofía / Mateo shout)
+    if (!this.voiceBufs.pantera) {
+      this.voiceBufs.pantera = this.synthFormantPhrase([
+        { type: 'n', d: 0.020, fc: 1100, bw: 600, v: 0.60 },                                // P
+        { type: 'v', d: 0.065, f1: 350, f2: 760,  f3: 2300, p0: 1.12, p1: 1.18, v: 0.95 },// U
+        { type: 'v', d: 0.032, f1: 380, f2: 1050, f3: 2350, p0: 1.10, p1: 1.06, v: 0.55 },// L
+        { type: 'n', d: 0.048, fc: 5200, bw: 1600, v: 0.70 },                               // S
+        { type: 'v', d: 0.070, f1: 490, f2: 860,  f3: 2400, p0: 1.04, p1: 0.98, v: 0.88 },// O
+        { type: 's', d: 0.030 },
+        { type: 'n', d: 0.020, fc: 1100, bw: 600, v: 0.60 },                                // P
+        { type: 'v', d: 0.075, f1: 780, f2: 1280, f3: 2500, p0: 1.16, p1: 1.12, v: 0.95 },// A
+        { type: 'n', d: 0.020, fc: 2800, bw: 900, v: 0.65 },                                // T
+        { type: 'v', d: 0.115, f1: 520, f2: 1900, f3: 2560, p0: 1.28, p1: 1.05, v: 1.12 },// E!!
+        { type: 'n', d: 0.020, fc: 1450, bw: 500, v: 0.50 },                                // R
+        { type: 'v', d: 0.085, f1: 770, f2: 1260, f3: 2500, p0: 0.96, p1: 0.82, v: 0.90 },// A!
+      ], 146);
+    }
+  },
+
+  playEpicVoice(key, pitchMult = 1.0) {
+    if (!this.ctx || !this.voiceBufs) return;
+    const buf = this.voiceBufs[key];
+    if (!buf) return;
+    const t0 = this.ctx.currentTime;
+
+    // Briefly duck BGM so the epic voice callout punches cleanly over music
+    if (this.bgmBus) {
+      this.bgmBus.gain.cancelScheduledValues(t0);
+      this.bgmBus.gain.setValueAtTime(this.bgmBus.gain.value, t0);
+      this.bgmBus.gain.linearRampToValueAtTime(0.14, t0 + 0.03);
+      this.bgmBus.gain.linearRampToValueAtTime(0.36, t0 + 0.95);
+    }
+
+    // Layer 1: Main voice + Layer 2: Epic chest sub-octave + 3-tap stereo stadium echo!
+    const taps = [
+      { delay: 0.000, gain: 1.35, rate: pitchMult,        pan:  0.00, wet: 0.62 },
+      { delay: 0.000, gain: 0.58, rate: pitchMult * 0.72, pan:  0.00, wet: 0.45 }, // deep epic sub-layer
+      { delay: 0.115, gain: 0.52, rate: pitchMult,        pan: -0.58, wet: 0.55 }, // Echo 1 (Left)
+      { delay: 0.235, gain: 0.34, rate: pitchMult,        pan:  0.58, wet: 0.50 }, // Echo 2 (Right)
+      { delay: 0.365, gain: 0.20, rate: pitchMult,        pan:  0.00, wet: 0.45 }, // Echo 3 (Center tail)
+    ];
+    taps.forEach(tp => {
+      const src = this.ctx.createBufferSource();
+      src.buffer = buf;
+      src.playbackRate.value = tp.rate;
+      const g = this.ctx.createGain();
+      g.gain.value = tp.gain;
+      src.connect(g);
+      let outNode = g;
+      if (tp.pan !== 0 && this.ctx.createStereoPanner) {
+        const pn = this.ctx.createStereoPanner();
+        pn.pan.value = tp.pan;
+        g.connect(pn);
+        outNode = pn;
+      }
+      outNode.connect(this.sfxBus);
+      if (this.wetBus) {
+        const wg = this.ctx.createGain();
+        wg.gain.value = tp.wet;
+        outNode.connect(wg);
+        wg.connect(this.wetBus);
+      }
+      src.start(t0 + tp.delay);
+    });
+  },
+
+  examenOral(charId = 'aldo') {
     if (!this._ready()) return;
-    [220, 277.18, 329.63, 440].forEach((f, i) => this.chordNote(f, 0.36, 0.11, 0, 'sawtooth', 3400, null, (i - 1.5) * 0.25));
-    this.noise({ dur: 0.38, vol: 0.26, filterType: 'bandpass', freq: 900, endFreq: 2600, q: 3.2, attack: 0.02, wet: 0.45 });
-    this.fmVoice({ freq: 310, endFreq: 110, modRatio: 2.5, modIndex: 340, dur: 0.35, vol: 0.25, wave: 'sawtooth', wet: 0.4 });
+    if (!this.voiceBufs || !this.voiceBufs.aldo) this.buildVoiceBuffers();
+    const voiceKey = charId === 'aldo' ? 'aldo' : 'pantera';
+    const rate = charId === 'sofia' ? 1.24 : (charId === 'mateo' ? 0.94 : 1.0);
+    // Instant 0ms epic voiced shout + stadium echo!
+    this.playEpicVoice(voiceKey, rate);
+    // Sonic shockwave brass + sub-impact underneath
+    [220, 277.18, 329.63, 440].forEach((f, i) => this.chordNote(f, 0.42, 0.10, 0, 'sawtooth', 3400, null, (i - 1.5) * 0.28));
+    this.noise({ dur: 0.36, vol: 0.22, filterType: 'bandpass', freq: 950, endFreq: 2800, q: 3.0, attack: 0.01, wet: 0.5 });
+    this.fmVoice({ freq: 290, endFreq: 75, modRatio: 2.2, modIndex: 320, dur: 0.38, vol: 0.26, wave: 'sawtooth', wet: 0.48 });
   },
 
   glassesThrow() {
